@@ -266,7 +266,7 @@ HRESULT saveShortcut() {
         return result;
     }
     if (GetFileAttributesW(shortcut.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        return S_FALSE;
     }
 
     std::wstring executable(32768, L'\0');
@@ -281,6 +281,9 @@ HRESULT saveShortcut() {
     if (SUCCEEDED(result)) {
         result = link->SetPath(executable.c_str());
         if (SUCCEEDED(result)) {
+            result = link->SetIconLocation(executable.c_str(), 0);
+        }
+        if (SUCCEEDED(result)) {
             IPersistFile* file = nullptr;
             result = link->QueryInterface(IID_PPV_ARGS(&file));
             if (SUCCEEDED(result)) {
@@ -293,26 +296,38 @@ HRESULT saveShortcut() {
     return result;
 }
 
-void createShortcut() {
+void createFirstRunShortcut() {
+    constexpr wchar_t valueName[] = L"DesktopShortcutInitialized";
+    DWORD initialized = 0;
+    DWORD size = sizeof initialized;
+    const auto status = RegGetValueW(HKEY_CURRENT_USER, settingsKey, valueName,
+                                     RRF_RT_REG_DWORD, nullptr, &initialized, &size);
+    if (status == ERROR_SUCCESS && initialized == 1) {
+        return;
+    }
+
     HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(result)) {
         result = saveShortcut();
         CoUninitialize();
     }
-    if (result == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        console << L"На рабочем столе уже есть ярлык VideoFormat.\n";
-    } else if (SUCCEEDED(result)) {
-        console << L"Ярлык VideoFormat создан на рабочем столе.\n";
-    } else {
-        console << L"Не удалось создать ярлык. Код 0x" << std::hex << result << std::dec << L".\n";
+    if (FAILED(result)) {
+        console << L"Не удалось создать ярлык на рабочем столе. Код 0x"
+                << std::hex << result << std::dec << L".\n";
+        return;
     }
+
+    // An existing shortcut also completes setup. Leave it in place.
+    initialized = 1;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, valueName,
+                    REG_DWORD, &initialized, sizeof initialized);
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
-        std::cout << "VideoFormat 0.1.0\n";
+        std::cout << "VideoFormat 0.2.0\n";
         return 0;
     }
 
@@ -338,6 +353,7 @@ int main(int argc, char* argv[]) {
 
     Settings settings = loadSettings();
     console << L"VideoFormat\n";
+    createFirstRunShortcut();
     for (;;) {
         try {
             auto monitors = activeMonitors();
@@ -354,7 +370,7 @@ int main(int argc, char* argv[]) {
             } else {
                 console << L"\nВыберите внешний монитор через пункт 3.\n";
             }
-            console << L"3. Выбрать внешний монитор\n4. Создать ярлык на рабочем столе\n0. Выход\n";
+            console << L"3. Выбрать внешний монитор\n0. Выход\n";
 
             std::wstring choice;
             if (!readChoice(choice) || choice == L"0") {
@@ -362,8 +378,6 @@ int main(int argc, char* argv[]) {
             }
             if (choice == L"3") {
                 chooseMonitor(monitors, settings);
-            } else if (choice == L"4") {
-                createShortcut();
             } else if ((choice == L"1" || choice == L"2") && selected != monitors.end()) {
                 // Resolve the physical monitor again after waiting for keyboard input.
                 const auto current = activeMonitors();
