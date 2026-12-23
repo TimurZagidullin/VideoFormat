@@ -1,1 +1,2 @@
-101 ICON "VideoFormat.ico"
+#include "resource.h"
+IDI_VIDEOFORMAT ICON "VideoFormat.ico"

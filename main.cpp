@@ -4,9 +4,12 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 
+#include "resource.h"
+
 #include <algorithm>
 #include <cwchar>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -17,6 +20,7 @@ namespace {
 
 std::wostringstream console;
 
+constexpr char version[] = "0.2.2";
 constexpr DWORD recordingWidth = 1920;
 constexpr DWORD normalWidth = 2560;
 constexpr DWORD height = 1080;
@@ -257,18 +261,77 @@ void switchMode(const Monitor& monitor, Settings& settings, DWORD width) {
     }
 }
 
-HRESULT saveShortcut() {
-    PWSTR desktop = nullptr;
-    HRESULT result = SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop);
-    std::wstring shortcut = SUCCEEDED(result) ? std::wstring(desktop) + L"\\VideoFormat.lnk" : L"";
-    CoTaskMemFree(desktop);
+template <typename Interface>
+using ComPtr = std::unique_ptr<Interface, decltype([](Interface* object) { object->Release(); })>;
+
+HRESULT saveShortcut(const std::wstring& shortcut, const std::wstring& executable) {
+    constexpr int iconIndex = -IDI_VIDEOFORMAT;
+    const DWORD attributes = GetFileAttributesW(shortcut.c_str());
+    const bool exists = attributes != INVALID_FILE_ATTRIBUTES;
+    if (!exists) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND) {
+            return HRESULT_FROM_WIN32(error);
+        }
+    }
+
+    IShellLinkW* rawLink = nullptr;
+    HRESULT result = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&rawLink));
     if (FAILED(result)) {
         return result;
     }
-    if (GetFileAttributesW(shortcut.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        return S_FALSE;
+    ComPtr<IShellLinkW> link(rawLink);
+
+    IPersistFile* rawFile = nullptr;
+    result = link->QueryInterface(IID_PPV_ARGS(&rawFile));
+    if (FAILED(result)) {
+        return result;
+    }
+    ComPtr<IPersistFile> file(rawFile);
+
+    if (exists) {
+        result = file->Load(shortcut.c_str(), STGM_READ);
+        if (FAILED(result)) {
+            return result;
+        }
+        wchar_t target[32768]{};
+        result = link->GetPath(target, static_cast<int>(std::size(target)), nullptr, SLGP_RAWPATH);
+        if (result != S_OK) {
+            return FAILED(result) ? result : HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        }
+        const std::wstring_view targetPath(target);
+        const auto separator = targetPath.find_last_of(L"\\/");
+        const auto filename = separator == std::wstring_view::npos ? targetPath : targetPath.substr(separator + 1);
+        const bool sameTarget = _wcsicmp(target, executable.c_str()) == 0;
+        if (!sameTarget && _wcsicmp(filename.data(), L"VideoFormat.exe") != 0) {
+            return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+        }
+
+        wchar_t iconPath[32768]{};
+        int currentIndex = 0;
+        if (sameTarget &&
+            link->GetIconLocation(iconPath, static_cast<int>(std::size(iconPath)), &currentIndex) == S_OK &&
+            currentIndex == iconIndex && _wcsicmp(iconPath, executable.c_str()) == 0) {
+            return S_FALSE;
+        }
     }
 
+    result = link->SetPath(executable.c_str());
+    if (SUCCEEDED(result)) {
+        result = link->SetIconLocation(executable.c_str(), iconIndex);
+    }
+    if (SUCCEEDED(result)) {
+        result = file->Save(shortcut.c_str(), TRUE);
+    }
+    if (SUCCEEDED(result)) {
+        SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, executable.c_str(), nullptr);
+        SHChangeNotify(exists ? SHCNE_UPDATEITEM : SHCNE_CREATE, SHCNF_PATHW, shortcut.c_str(), nullptr);
+    }
+    return result;
+}
+
+HRESULT updateDesktopShortcut() {
     std::wstring executable(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
     if (!length || length >= executable.size()) {
@@ -276,58 +339,30 @@ HRESULT saveShortcut() {
     }
     executable.resize(length);
 
-    IShellLinkW* link = nullptr;
-    result = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link));
-    if (SUCCEEDED(result)) {
-        result = link->SetPath(executable.c_str());
-        if (SUCCEEDED(result)) {
-            result = link->SetIconLocation(executable.c_str(), 0);
-        }
-        if (SUCCEEDED(result)) {
-            IPersistFile* file = nullptr;
-            result = link->QueryInterface(IID_PPV_ARGS(&file));
-            if (SUCCEEDED(result)) {
-                result = file->Save(shortcut.c_str(), TRUE);
-                file->Release();
-            }
-        }
-        link->Release();
-    }
-    return result;
+    PWSTR desktop = nullptr;
+    const HRESULT result = SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop);
+    const std::wstring shortcut = SUCCEEDED(result) ? std::wstring(desktop) + L"\\VideoFormat.lnk" : L"";
+    CoTaskMemFree(desktop);
+    return FAILED(result) ? result : saveShortcut(shortcut, executable);
 }
 
-void createFirstRunShortcut() {
-    constexpr wchar_t valueName[] = L"DesktopShortcutInitialized";
-    DWORD initialized = 0;
-    DWORD size = sizeof initialized;
-    const auto status = RegGetValueW(HKEY_CURRENT_USER, settingsKey, valueName,
-                                     RRF_RT_REG_DWORD, nullptr, &initialized, &size);
-    if (status == ERROR_SUCCESS && initialized == 1) {
-        return;
-    }
-
+void ensureDesktopShortcut() {
     HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(result)) {
-        result = saveShortcut();
+        result = updateDesktopShortcut();
         CoUninitialize();
     }
     if (FAILED(result)) {
-        console << L"Не удалось создать ярлык на рабочем столе. Код 0x"
+        console << L"Не удалось настроить ярлык на рабочем столе. Код 0x"
                 << std::hex << result << std::dec << L".\n";
-        return;
     }
-
-    // An existing shortcut also completes setup. Leave it in place.
-    initialized = 1;
-    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, valueName,
-                    REG_DWORD, &initialized, sizeof initialized);
 }
 
 } // namespace
 
 int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
-        std::cout << "VideoFormat 0.2.1\n";
+        std::cout << "VideoFormat " << version << '\n';
         return 0;
     }
 
@@ -352,8 +387,8 @@ int main(int argc, char* argv[]) {
     }
 
     Settings settings = loadSettings();
-    console << L"VideoFormat\n";
-    createFirstRunShortcut();
+    console << L"VideoFormat " << version << L"\n";
+    ensureDesktopShortcut();
     for (;;) {
         try {
             auto monitors = activeMonitors();

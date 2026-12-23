@@ -1,0 +1,1 @@
+#define IDI_VIDEOFORMAT 102
