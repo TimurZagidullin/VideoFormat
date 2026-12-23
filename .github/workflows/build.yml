@@ -1,0 +1,32 @@
+name: Build Windows executable
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Compile with MSVC
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          if not defined VSINSTALL exit /b 1
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          call build.cmd
+      - name: Verify the executable starts
+        shell: pwsh
+        run: |
+          $version = & .\build\VideoFormat.exe --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^VideoFormat \d+\.\d+\.\d+$') {
+            throw 'VideoFormat failed the startup check.'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VideoFormat-Windows-x64
+          path: build/VideoFormat.exe
+          if-no-files-found: error
