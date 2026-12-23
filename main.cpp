@@ -358,12 +358,32 @@ void ensureDesktopShortcut() {
     }
 }
 
+int checkIconResource() {
+    const HMODULE executable = GetModuleHandleW(nullptr);
+    for (const int size : {16, 32}) {
+        const HANDLE icon = LoadImageW(executable, MAKEINTRESOURCEW(IDI_VIDEOFORMAT),
+                                       IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+        if (!icon) {
+            const DWORD error = GetLastError();
+            std::cerr << "Cannot load the " << size << 'x' << size
+                      << " icon resource. Windows error " << error << ".\n";
+            return 1;
+        }
+        DestroyIcon(static_cast<HICON>(icon));
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::cout << "VideoFormat " << version << '\n';
         return 0;
+    }
+
+    if (argc == 2 && std::string_view(argv[1]) == "--check-icon") {
+        return checkIconResource();
     }
 
     DWORD inputMode = 0;

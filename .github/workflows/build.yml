@@ -25,29 +25,12 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $version -notmatch '^VideoFormat \d+\.\d+\.\d+$') {
             throw 'VideoFormat failed the startup check.'
           }
-      - name: Verify Windows can extract the icon
+      - name: Verify the embedded icon loads
         shell: pwsh
         run: |
-          Add-Type @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class VideoFormatIconCheck {
-              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-              public static extern uint ExtractIconEx(string path, int index, out IntPtr large, out IntPtr small, uint count);
-              [DllImport("user32.dll")]
-              public static extern bool DestroyIcon(IntPtr icon);
-          }
-          '@
-          $exe = (Resolve-Path .\build\VideoFormat.exe).Path
-          $large = $small = [IntPtr]::Zero
-          try {
-            $count = [VideoFormatIconCheck]::ExtractIconEx($exe, 0, [ref]$large, [ref]$small, 1)
-            if ($count -ne 1 -or $large -eq [IntPtr]::Zero -or $small -eq [IntPtr]::Zero) {
-              throw 'Windows could not load both VideoFormat icon sizes.'
-            }
-          } finally {
-            if ($large -ne [IntPtr]::Zero) { [void][VideoFormatIconCheck]::DestroyIcon($large) }
-            if ($small -ne [IntPtr]::Zero) { [void][VideoFormatIconCheck]::DestroyIcon($small) }
+          & .\build\VideoFormat.exe --check-icon
+          if ($LASTEXITCODE -ne 0) {
+            throw 'VideoFormat failed the embedded icon check.'
           }
       - uses: actions/upload-artifact@v4
         with:
