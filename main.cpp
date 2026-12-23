@@ -327,7 +327,7 @@ void createFirstRunShortcut() {
 
 int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
-        std::cout << "VideoFormat 0.2.0\n";
+        std::cout << "VideoFormat 0.2.1\n";
         return 0;
     }
 
