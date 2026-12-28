@@ -1,1 +1,8 @@
 #define IDI_VIDEOFORMAT 102
+
+#define IDD_MAIN 200
+#define IDC_MONITOR 201
+#define IDC_RECORD 202
+#define IDC_NORMAL 203
+#define IDC_STATUS 204
+#define IDC_REFRESH 205

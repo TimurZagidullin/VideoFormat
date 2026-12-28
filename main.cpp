@@ -1,3 +1,5 @@
+#define UNICODE
+#define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -18,9 +20,9 @@
 
 namespace {
 
-std::wostringstream console;
+std::wostringstream status;
 
-constexpr char version[] = "0.2.2";
+constexpr char version[] = "0.3.0";
 constexpr DWORD recordingWidth = 1920;
 constexpr DWORD normalWidth = 2560;
 constexpr DWORD height = 1080;
@@ -146,68 +148,8 @@ std::optional<DEVMODEW> findMode(const Monitor& monitor, DWORD width,
 }
 
 void showMode(const DEVMODEW& mode) {
-    console << mode.dmPelsWidth << L"×" << mode.dmPelsHeight
+    status << mode.dmPelsWidth << L"×" << mode.dmPelsHeight
                << L", " << mode.dmDisplayFrequency << L" Гц";
-}
-
-bool readChoice(std::wstring& choice) {
-    console << L"> ";
-    const auto output = console.str();
-    console.str(L"");
-    DWORD count = 0;
-    if (!WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), output.data(),
-                       static_cast<DWORD>(output.size()), &count, nullptr)) {
-        return false;
-    }
-
-    wchar_t buffer[64];
-    choice.clear();
-    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-    while (ReadConsoleW(input, buffer, static_cast<DWORD>(std::size(buffer)), &count, nullptr) && count) {
-        choice.append(buffer, count);
-        const auto newline = choice.find_first_of(L"\r\n");
-        if (newline != std::wstring::npos) {
-            choice.resize(newline);
-            return true;
-        }
-    }
-    return false;
-}
-
-void chooseMonitor(const std::vector<Monitor>& monitors, Settings& settings) {
-    if (monitors.empty()) {
-        console << L"Внешний монитор недоступен. Подключите его и включите "
-                      L"«Расширить» или «Только второй экран» в меню Win+P.\n";
-        return;
-    }
-
-    for (size_t i = 0; i < monitors.size(); ++i) {
-        console << i + 1 << L". " << monitors[i].name << L" (" << monitors[i].source << L")";
-        if (const auto mode = readMode(monitors[i], ENUM_CURRENT_SETTINGS)) {
-            console << L" — ";
-            showMode(*mode);
-        }
-        console << L"\n";
-    }
-    console << L"Введите номер внешнего монитора или 0 для отмены.\n";
-
-    std::wstring choice;
-    if (!readChoice(choice) || choice == L"0") {
-        return;
-    }
-    for (size_t i = 0; i < monitors.size(); ++i) {
-        if (choice == std::to_wstring(i + 1)) {
-            Settings selected{};
-            if (_wcsicmp(monitors[i].path.c_str(), settings.monitorPath) == 0) {
-                return;
-            }
-            wcscpy_s(selected.monitorPath, std::size(selected.monitorPath), monitors[i].path.c_str());
-            saveSettings(selected);
-            settings = selected;
-            return;
-        }
-    }
-    console << L"В списке нет такого номера.\n";
 }
 
 void switchMode(const Monitor& monitor, Settings& settings, DWORD width) {
@@ -221,7 +163,7 @@ void switchMode(const Monitor& monitor, Settings& settings, DWORD width) {
         ? settings.normalHz : current->dmDisplayFrequency;
     if (current->dmPelsWidth == width && current->dmPelsHeight == height &&
         current->dmDisplayFrequency == preferredHz) {
-        console << L"Этот режим уже включён.\n";
+        status << L"Этот режим уже включён.\n";
         return;
     }
 
@@ -233,7 +175,7 @@ void switchMode(const Monitor& monitor, Settings& settings, DWORD width) {
     const wchar_t* source = monitor.source.c_str();
     const auto test = ChangeDisplaySettingsExW(source, &*mode, nullptr, CDS_TEST, nullptr);
     if (test != DISP_CHANGE_SUCCESSFUL) {
-        console << L"Windows отклонила проверку режима. Код " << test << L".\n";
+        status << L"Windows отклонила проверку режима. Код " << test << L".\n";
         return;
     }
 
@@ -245,7 +187,7 @@ void switchMode(const Monitor& monitor, Settings& settings, DWORD width) {
     }
     const auto applied = ChangeDisplaySettingsExW(source, &*mode, nullptr, CDS_UPDATEREGISTRY, nullptr);
     if (applied != DISP_CHANGE_SUCCESSFUL) {
-        console << L"Windows не применила режим сразу. Код " << applied << L".\n";
+        status << L"Windows не применила режим сразу. Код " << applied << L".\n";
         return;
     }
 
@@ -253,11 +195,11 @@ void switchMode(const Monitor& monitor, Settings& settings, DWORD width) {
     if (!actual) {
         throw L"Windows приняла изменение, но прочитать текущий режим не удалось.";
     }
-    console << L"Текущий режим — ";
+    status << L"Текущий режим — ";
     showMode(*actual);
-    console << L".\n";
+    status << L".\n";
     if (actual->dmPelsWidth != width || actual->dmPelsHeight != height) {
-        console << L"Разрешение отличается от выбранного.\n";
+        status << L"Разрешение отличается от выбранного.\n";
     }
 }
 
@@ -353,7 +295,7 @@ void ensureDesktopShortcut() {
         CoUninitialize();
     }
     if (FAILED(result)) {
-        console << L"Не удалось настроить ярлык на рабочем столе. Код 0x"
+        status << L"Не удалось настроить ярлык на рабочем столе. Код 0x"
                 << std::hex << result << std::dec << L".\n";
     }
 }
@@ -374,85 +316,275 @@ int checkIconResource() {
     return 0;
 }
 
+constexpr COLORREF ink = RGB(32, 38, 49);
+constexpr COLORREF muted = RGB(89, 99, 116);
+constexpr COLORREF accent = RGB(208, 56, 43);
+
+struct WindowState {
+    Settings settings = loadSettings();
+    std::vector<Monitor> monitors;
+    DWORD currentWidth = 0;
+    HFONT heading = nullptr;
+    bool smokeTest = false;
+};
+
+void drawCard(const DRAWITEMSTRUCT& item, const WindowState& state) {
+    const bool recording = item.CtlID == IDC_RECORD;
+    const bool selected = state.currentWidth == (recording ? recordingWidth : normalWidth);
+    const bool disabled = item.itemState & ODS_DISABLED;
+    const bool pressed = item.itemState & ODS_SELECTED;
+    const COLORREF line = selected ? accent : RGB(208, 215, 225);
+    const COLORREF fill = pressed ? RGB(232, 236, 242) :
+                          selected ? RGB(255, 242, 238) : RGB(248, 249, 252);
+    const COLORREF text = disabled ? RGB(147, 156, 169) : selected ? accent : ink;
+    HDC dc = item.hDC;
+    const RECT bounds = item.rcItem;
+    const int width = bounds.right;
+    const int heightPx = bounds.bottom;
+    const int center = width / 2;
+    const int stroke = std::max(2, width / 94);
+    const int saved = SaveDC(dc);
+    FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, fill);
+    HPEN border = CreatePen(PS_SOLID, selected ? stroke : 1, line);
+    SelectObject(dc, border);
+    RoundRect(dc, 2, 2, width - 2, heightPx - 2, width / 8, width / 8);
+
+    // Keep both display outlines at the same height to show their aspect ratios.
+    const int frameHeight = heightPx / 5;
+    const int half = MulDiv(frameHeight, recording ? 1920 : 2560, 2160);
+    const int top = heightPx / 7;
+    HPEN frame = CreatePen(PS_SOLID, stroke, text);
+    SelectObject(dc, frame);
+    RoundRect(dc, center - half, top, center + half, top + frameHeight, 4 * stroke, 4 * stroke);
+    if (recording) {
+        SetDCBrushColor(dc, text);
+        const int radius = frameHeight / 9;
+        Ellipse(dc, center - radius, top + frameHeight / 2 - radius,
+                center + radius, top + frameHeight / 2 + radius);
+    }
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, text);
+    SelectObject(dc, state.heading);
+    RECT title{0, heightPx * 40 / 100, width, heightPx * 66 / 100};
+    constexpr UINT flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+    DrawTextW(dc, recording ? L"1920 × 1080" : L"2560 × 1080", -1, &title, flags);
+    SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0)));
+    SetTextColor(dc, disabled ? text : muted);
+    RECT caption{0, heightPx * 65 / 100, width, heightPx * 90 / 100};
+    DrawTextW(dc, recording ? L"Для записи" : L"Обычный режим", -1, &caption, flags);
+    if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
+        RECT focus = bounds;
+        InflateRect(&focus, -4 * stroke, -4 * stroke);
+        DrawFocusRect(dc, &focus);
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(frame);
+    DeleteObject(border);
+}
+
+void setCurrent(HWND window, WindowState& state, const DEVMODEW* mode) {
+    state.currentWidth = mode && mode->dmPelsHeight == height ? mode->dmPelsWidth : 0;
+    for (int id : {IDC_RECORD, IDC_NORMAL}) {
+        HWND button = GetDlgItem(window, id);
+        EnableWindow(button, mode != nullptr);
+        InvalidateRect(button, nullptr, FALSE);
+    }
+}
+
+void refresh(HWND window, WindowState& state) {
+    HWND combo = GetDlgItem(window, IDC_MONITOR);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    setCurrent(window, state, nullptr);
+    state.monitors = activeMonitors();
+    int selected = state.monitors.size() == 1 ? 0 : -1;
+    for (size_t i = 0; i < state.monitors.size(); ++i) {
+        const auto& monitor = state.monitors[i];
+        const auto label = monitor.name + L"   ·   " + monitor.source.substr(monitor.source.find_last_of(L'\\') + 1);
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (_wcsicmp(state.settings.monitorPath, monitor.path.c_str()) == 0) {
+            selected = static_cast<int>(i);
+        }
+    }
+    EnableWindow(combo, !state.monitors.empty());
+    if (selected < 0) {
+        const bool empty = state.monitors.empty();
+        const wchar_t* prompt = empty ? L"Монитор не найден" : L"Выберите монитор";
+        const auto index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(prompt));
+        SendMessageW(combo, CB_SETCURSEL, index, 0);
+        status << (empty ? L"Подключите монитор и выберите «Расширить» или «Только второй экран» в Win + P."
+                         : L"Выберите внешний монитор в списке.");
+        return;
+    }
+    SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    const auto current = readMode(state.monitors[selected], ENUM_CURRENT_SETTINGS);
+    if (!current) {
+        throw L"Не удалось прочитать режим. Обновите список.";
+    }
+    setCurrent(window, state, &*current);
+    status << L"Сейчас   ·   ";
+    showMode(*current);
+}
+
+void selectMode(HWND window, WindowState& state, int id) {
+    const auto index = SendDlgItemMessageW(window, IDC_MONITOR, CB_GETCURSEL, 0, 0);
+    if (index < 0 || static_cast<size_t>(index) >= state.monitors.size()) {
+        refresh(window, state);
+        return;
+    }
+    const auto path = state.monitors[index].path;
+    const auto connected = activeMonitors();
+    const auto monitor = std::find_if(connected.begin(), connected.end(), [&](const Monitor& entry) {
+        return entry.path == path;
+    });
+    if (monitor == connected.end()) {
+        setCurrent(window, state, nullptr);
+        throw L"Монитор отключён. Обновите список.";
+    }
+    if (_wcsicmp(path.c_str(), state.settings.monitorPath) != 0) {
+        Settings selected{};
+        wcscpy_s(selected.monitorPath, std::size(selected.monitorPath), path.c_str());
+        saveSettings(selected);
+        state.settings = selected;
+    }
+    if (id == IDC_MONITOR) {
+        refresh(window, state);
+        return;
+    }
+    switchMode(*monitor, state.settings, id == IDC_RECORD ? recordingWidth : normalWidth);
+    const auto actual = readMode(*monitor, ENUM_CURRENT_SETTINGS);
+    setCurrent(window, state, actual ? &*actual : nullptr);
+}
+
+INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<WindowState*>(lParam);
+        SetWindowLongPtrW(window, DWLP_USER, lParam);
+        const auto icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_VIDEOFORMAT));
+        SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+        LOGFONTW font{};
+        GetObjectW(reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0)), sizeof font, &font);
+        font.lfWeight = FW_SEMIBOLD;
+        font.lfHeight = MulDiv(font.lfHeight, 14, 10);
+        state->heading = CreateFontIndirectW(&font);
+        if (state->smokeTest) {
+            const bool ready = state->heading && GetDlgItem(window, IDC_MONITOR) &&
+                               GetDlgItem(window, IDC_RECORD) && GetDlgItem(window, IDC_NORMAL);
+            EndDialog(window, ready ? 0 : 1);
+            return TRUE;
+        }
+    }
+    if (!state) {
+        return FALSE;
+    }
+
+    int action = 0;
+    switch (message) {
+    case WM_CTLCOLORDLG:
+        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+    case WM_CTLCOLORSTATIC: {
+        const auto dc = reinterpret_cast<HDC>(wParam);
+        SetTextColor(dc, reinterpret_cast<HWND>(lParam) == GetDlgItem(window, IDC_STATUS) ? muted : ink);
+        SetBkColor(dc, RGB(255, 255, 255));
+        return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
+    }
+    case WM_DRAWITEM:
+        if (wParam != IDC_RECORD && wParam != IDC_NORMAL) {
+            return FALSE;
+        }
+        drawCard(*reinterpret_cast<DRAWITEMSTRUCT*>(lParam), *state);
+        return TRUE;
+    case WM_CLOSE:
+        EndDialog(window, 0);
+        return TRUE;
+    case WM_DISPLAYCHANGE:
+        PostMessageW(window, WM_APP, 0, 0);
+        return TRUE;
+    case WM_APP:
+    case WM_INITDIALOG:
+        break;
+    case WM_COMMAND:
+        action = LOWORD(wParam);
+        if (action == IDOK) {
+            action = GetDlgCtrlID(GetFocus());
+            if (action != IDC_RECORD && action != IDC_NORMAL && action != IDC_REFRESH) {
+                return TRUE;
+            }
+        }
+        if (action == IDCANCEL) {
+            EndDialog(window, 0);
+            return TRUE;
+        }
+        if (action == IDC_MONITOR) {
+            if (HIWORD(wParam) != CBN_SELCHANGE) {
+                return FALSE;
+            }
+        } else if (action != IDC_RECORD && action != IDC_NORMAL && action != IDC_REFRESH) {
+            return FALSE;
+        }
+        break;
+    default:
+        return FALSE;
+    }
+    status.str(L"");
+    try {
+        if (action == IDC_RECORD || action == IDC_NORMAL || action == IDC_MONITOR) {
+            selectMode(window, *state, action);
+        } else {
+            refresh(window, *state);
+        }
+    } catch (const wchar_t* error) {
+        status.str(L"");
+        status << error;
+    }
+    SetDlgItemTextW(window, IDC_STATUS, status.str().c_str());
+    return TRUE;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+    const std::string_view command = argc == 2 ? argv[1] : "";
+    if (command == "--version") {
         std::cout << "VideoFormat " << version << '\n';
         return 0;
     }
-
-    if (argc == 2 && std::string_view(argv[1]) == "--check-icon") {
+    if (command == "--check-icon") {
         return checkIconResource();
     }
 
-    DWORD inputMode = 0;
-    if (!GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &inputMode) ||
-        !SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), inputMode | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) {
-        std::cerr << "Open VideoFormat in a Windows console.\n";
-        return 1;
-    }
-    SetConsoleTitleW(L"VideoFormat");
-
-    const HANDLE instance = CreateMutexW(nullptr, TRUE, L"Local\\VideoFormat");
-    const DWORD mutexStatus = GetLastError();
-    if (!instance || mutexStatus == ERROR_ALREADY_EXISTS) {
-        if (instance) {
-            CloseHandle(instance);
+    SetProcessDPIAware();
+    WindowState state;
+    state.smokeTest = command == "--check-ui";
+    HANDLE instance = nullptr;
+    if (!state.smokeTest) {
+        instance = CreateMutexW(nullptr, FALSE, L"Local\\VideoFormat");
+        if (!instance || GetLastError() == ERROR_ALREADY_EXISTS) {
+            if (HWND previous = FindWindowW(L"#32770", L"VideoFormat")) {
+                ShowWindow(previous, SW_RESTORE);
+                SetForegroundWindow(previous);
+            }
+            if (instance) {
+                CloseHandle(instance);
+            }
+            return 1;
         }
-        console << L"Закройте другое окно VideoFormat и попробуйте снова.\n";
-        std::wstring choice;
-        readChoice(choice);
-        return 1;
-    }
-
-    Settings settings = loadSettings();
-    console << L"VideoFormat " << version << L"\n";
-    ensureDesktopShortcut();
-    for (;;) {
-        try {
-            auto monitors = activeMonitors();
-            const auto selected = std::find_if(monitors.begin(), monitors.end(), [&](const auto& monitor) {
-                return _wcsicmp(monitor.path.c_str(), settings.monitorPath) == 0;
-            });
-            if (selected != monitors.end()) {
-                console << L"\nМонитор — " << selected->name;
-                if (const auto mode = readMode(*selected, ENUM_CURRENT_SETTINGS)) {
-                    console << L", ";
-                    showMode(*mode);
-                }
-                console << L"\n1. Для записи — 1920×1080\n2. Обычный режим — 2560×1080\n";
-            } else {
-                console << L"\nВыберите внешний монитор через пункт 3.\n";
-            }
-            console << L"3. Выбрать внешний монитор\n0. Выход\n";
-
-            std::wstring choice;
-            if (!readChoice(choice) || choice == L"0") {
-                break;
-            }
-            if (choice == L"3") {
-                chooseMonitor(monitors, settings);
-            } else if ((choice == L"1" || choice == L"2") && selected != monitors.end()) {
-                // Resolve the physical monitor again after waiting for keyboard input.
-                const auto current = activeMonitors();
-                const auto connected = std::find_if(current.begin(), current.end(), [&](const auto& monitor) {
-                    return _wcsicmp(monitor.path.c_str(), settings.monitorPath) == 0;
-                });
-                if (connected == current.end()) {
-                    throw L"Выбранный монитор сейчас недоступен.";
-                }
-                switchMode(*connected, settings, choice == L"1" ? recordingWidth : normalWidth);
-            } else {
-                console << L"Введите номер пункта меню.\n";
-            }
-        } catch (const wchar_t* message) {
-            console << L"\n" << message << L"\nНажмите Enter, чтобы вернуться в меню, или 0 для выхода.\n";
-            std::wstring choice;
-            if (!readChoice(choice) || choice == L"0") {
-                break;
-            }
+        ensureDesktopShortcut();
+        if (!status.str().empty()) {
+            MessageBoxW(nullptr, status.str().c_str(), L"VideoFormat", MB_ICONWARNING);
         }
     }
-    CloseHandle(instance);
+    const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MAIN),
+                                        nullptr, dialogProc, reinterpret_cast<LPARAM>(&state));
+    if (state.heading) {
+        DeleteObject(state.heading);
+    }
+    if (instance) {
+        CloseHandle(instance);
+    }
+    return result == 0 ? 0 : 1;
 }
