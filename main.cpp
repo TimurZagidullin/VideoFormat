@@ -10,6 +10,10 @@
 
 #include <algorithm>
 #include <numeric>
+#include <array>
+#include <map>
+#include <commctrl.h>
+#include <windowsx.h>
 #include <set>
 #include <cmath>
 #include <dwmapi.h>
@@ -33,7 +37,7 @@ namespace {
 
 std::wostringstream status;
 
-constexpr char version[] = "0.4.0";
+constexpr char version[] = "0.5.0";
 constexpr DWORD recordingWidth = 1920;
 constexpr DWORD normalWidth = 2560;
 constexpr DWORD height = 1080;
@@ -155,6 +159,27 @@ std::vector<DEVMODEW> availableModes(const Monitor& monitor, const DEVMODEW& cur
     return modes;
 }
 
+std::optional<DEVMODEW> chooseMode(const std::vector<DEVMODEW>& modes, const DEVMODEW& current,
+                                   const Settings& settings, Resolution requested) {
+    if (dimensions(current) == requested) {
+        return current;
+    }
+    const Resolution normal{normalWidth, height};
+    const DWORD preferred = requested == normal && settings.normalHz
+        ? settings.normalHz : current.dmDisplayFrequency;
+    auto distance = [preferred](DWORD hz) {
+        return hz > preferred ? hz - preferred : preferred - hz;
+    };
+    std::optional<DEVMODEW> mode;
+    for (const auto& candidate : modes) {
+        if (dimensions(candidate) == requested &&
+            (!mode || distance(candidate.dmDisplayFrequency) < distance(mode->dmDisplayFrequency))) {
+            mode = candidate;
+        }
+    }
+    return mode;
+}
+
 void switchMode(const Monitor& monitor, Settings& settings, Resolution requested) {
     const auto current = readMode(monitor, ENUM_CURRENT_SETTINGS);
     if (!current) {
@@ -164,18 +189,7 @@ void switchMode(const Monitor& monitor, Settings& settings, Resolution requested
         return;
     }
     const Resolution normal{normalWidth, height};
-    const DWORD preferred = requested == normal && settings.normalHz
-        ? settings.normalHz : current->dmDisplayFrequency;
-    auto distance = [preferred](DWORD hz) {
-        return hz > preferred ? hz - preferred : preferred - hz;
-    };
-    std::optional<DEVMODEW> mode;
-    for (const auto& candidate : availableModes(monitor, *current)) {
-        if (dimensions(candidate) == requested &&
-            (!mode || distance(candidate.dmDisplayFrequency) < distance(mode->dmDisplayFrequency))) {
-            mode = candidate;
-        }
-    }
+    auto mode = chooseMode(availableModes(monitor, *current), *current, settings, requested);
     if (!mode) {
         throw L"Выбранное разрешение стало недоступно.";
     }
@@ -322,7 +336,7 @@ int checkIconResource() {
 }
 
 using namespace Gdiplus;
-constexpr int pageSize = 4;
+constexpr int visibleRows = 4;
 constexpr wchar_t themeKey[] = L"DarkTheme";
 using Favorites = std::set<Resolution>;
 
@@ -348,13 +362,46 @@ Favorites readFavorites(const Monitor& monitor) {
     return Favorites(saved.begin(), saved.end());
 }
 
+struct Binding {
+    Resolution size{};
+    WORD chord{};
+    WORD reserved{};
+};
+using Bindings = std::array<Binding, 2>;
+
+std::wstring aliasKey(const Monitor& monitor, Resolution size) {
+    return L"Name:" + monitor.path + L":" + label(size);
+}
+
+std::wstring readAlias(const Monitor& monitor, Resolution size) {
+    wchar_t text[49]{};
+    DWORD bytes = sizeof text;
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, aliasKey(monitor, size).c_str(),
+                     RRF_RT_REG_SZ, nullptr, text, &bytes) == ERROR_SUCCESS) {
+        return text;
+    }
+    if (size == Resolution{1920,1080}) return L"Для записи";
+    if (size == Resolution{2560,1080}) return L"Для работы";
+    return {};
+}
+
 struct WindowState {
     Settings settings = loadSettings();
     bool dark = darkPreference();
     bool smokeTest = false;
     bool all = false;
     int fullHeight = 0;
-    int page = 0;
+    int offset = 0;
+    int target = 0;
+    int rowHeight = 1;
+    int hover = -1;
+    int focus = 0;
+    int pressed = -1;
+    std::map<Resolution, std::wstring> aliases;
+    std::map<Resolution, DWORD> rates;
+    Bindings bindings{};
+    std::wstring boundDisplay;
+    bool editing = false;
     std::optional<Monitor> selected;
     std::optional<DEVMODEW> current;
     Favorites favorites;
@@ -369,11 +416,7 @@ struct WindowState {
                 visible.push_back(size);
             }
         }
-        page = std::clamp(page, 0, lastPage());
-    }
-
-    int lastPage() const {
-        return visible.empty() ? 0 : (static_cast<int>(visible.size()) - 1) / pageSize;
+        focus = std::clamp(focus, 0, std::max(0, static_cast<int>(visible.size()) - 1));
     }
 
     void toggle(Resolution size) {
@@ -398,12 +441,14 @@ void selectDisplay(WindowState& state, const Monitor& monitor) {
         saveSettings(updated);
         state.settings = updated;
     }
-    state.page = 0;
+    state.offset = state.target = state.focus = 0;
     state.all = false;
 }
 
 void refresh(WindowState& state) {
     state.resolutions.clear();
+    state.aliases.clear();
+    state.rates.clear();
     state.current.reset();
     state.selected.reset();
     state.error.clear();
@@ -429,8 +474,14 @@ void refresh(WindowState& state) {
         }
         state.favorites = readFavorites(display);
         std::set<Resolution, std::greater<>> unique;
-        for (const auto& mode : availableModes(display, *state.current)) {
+        const auto modes = availableModes(display, *state.current);
+        for (const auto& mode : modes) {
             unique.insert(dimensions(mode));
+        }
+        for (const auto size : unique) {
+            const auto mode = chooseMode(modes, *state.current, state.settings, size);
+            if (mode) state.rates[size] = mode->dmDisplayFrequency;
+            state.aliases[size] = readAlias(display, size);
         }
         state.resolutions.assign(unique.begin(), unique.end());
         if (unique.empty()) {
@@ -508,8 +559,8 @@ struct Palette {
 };
 
 Palette colors(bool dark) {
-    return dark ? Palette{0xff10131c, 0xff1d2230, 0xfff4f6ff, 0xffabb4ca, 0xffa4afff, 0xff293255, 0xffffc45c}
-                : Palette{0xfff3f5fa, 0xffffffff, 0xff171d32, 0xff59657d, 0xff4444cf, 0xffe2e6ff, 0xffc88205};
+    return dark ? Palette{0xff191b1e, 0xff282c31, 0xfff6f7fa, 0xffa9afb8, 0xff84dfc0, 0xff243731, 0xffefc479}
+                : Palette{0xffffffff, 0xfff1f3f5, 0xff171e26, 0xff626c77, 0xff137253, 0xffe7f6f0, 0xffb77916};
 }
 
 void rounded(Graphics& graphics, const RectF& box, float radius, const Brush& brush) {
@@ -554,7 +605,7 @@ void drawStar(Graphics& graphics, float x, float y, float radius, DWORD color, b
 void drawButton(const DRAWITEMSTRUCT& item, const WindowState& state) {
     const auto c = colors(state.dark);
     const int id = item.CtlID;
-    const float scale = item.rcItem.bottom / (id >= IDC_ROW ? 54.f : 40.f);
+    const float scale = item.rcItem.bottom / (id == IDC_MONITOR ? 44.f : 34.f);
     const float w = item.rcItem.right / scale;
     const float h = item.rcItem.bottom / scale;
     Graphics g(item.hDC);
@@ -562,23 +613,22 @@ void drawButton(const DRAWITEMSTRUCT& item, const WindowState& state) {
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
     g.Clear(Color(c.background));
-    const bool star = id >= IDC_STAR;
-    const int index = state.page * pageSize + id - (star ? IDC_STAR : IDC_ROW);
-    const bool row = id >= IDC_ROW && index >= 0 && index < static_cast<int>(state.visible.size());
-    const bool active = row && state.current && dimensions(*state.current) == state.visible[index];
+    const bool hovered = (SendMessageW(item.hwndItem, BM_GETSTATE, 0, 0) & BST_HOT) != 0 ||
+                         GetPropW(item.hwndItem, L"Hover") != nullptr;
     const bool theme = id == IDC_DARK || id == IDC_LIGHT;
-    const bool chosen = (id == IDC_DARK && state.dark) || (id == IDC_LIGHT && !state.dark) ||
-                        (id == IDC_FAVORITES && !state.all) || (id == IDC_ALL && state.all);
-    const DWORD foreground = chosen || active ? c.accent : c.ink;
-    const DWORD fill = (item.itemState & ODS_SELECTED) || active || chosen ? c.tint : c.surface;
-    SolidBrush surface{Color(fill)};
-    const bool left = id == IDC_LIGHT || (row && !star);
-    const bool right = id == IDC_DARK || star;
-    rounded(g, RectF(right ? -14.f : 0.f, 0, w + (left || right ? 14.f : 0.f), h), 12, surface);
-    Pen pen(Color(foreground), 1.8f);
+    const bool chosen = (id == IDC_DARK && state.dark) || (id == IDC_LIGHT && !state.dark);
+    const DWORD foreground = chosen ? c.ink : hovered ? c.accent : c.muted;
+    const DWORD well = state.dark ? 0xff101214 : 0xffeff1f4;
+    DWORD fill = hovered || (item.itemState & ODS_SELECTED) ? c.surface : c.background;
+    Pen pen(Color(foreground), 1.65f);
     pen.SetLineJoin(LineJoinRound);
     const float x = w / 2, y = h / 2;
     if (theme) {
+        SolidBrush track{Color(well)};
+        rounded(g, {id == IDC_LIGHT ? 0.f : -18.f, 0, w+18, h}, 17, track);
+        fill = chosen ? (state.dark ? 0xff32363a : 0xffffffff) : hovered ? c.surface : well;
+        SolidBrush surface{Color(fill)};
+        rounded(g, {2,3,w-4,h-6}, 14, surface);
         if (id == IDC_LIGHT) {
             g.DrawEllipse(&pen, x-4.5f, y-4.5f, 9.f, 9.f);
             for (int i = 0; i < 8; ++i) {
@@ -591,37 +641,31 @@ void drawButton(const DRAWITEMSTRUCT& item, const WindowState& state) {
             g.FillEllipse(&moon, x-9, y-9, 18.f, 18.f);
             g.FillEllipse(&surface, x-3, y-12, 16.f, 16.f);
         }
-    } else if (id == IDC_MONITOR) {
-        g.DrawRectangle(&pen, 13, 12, 19, 13);
-        g.DrawLine(&pen, 18, 29, 27, 29);
-        drawText(g, state.selected ? state.selected->name : L"Выберите монитор", {41, 0, w-75, h}, 15, c.ink, true);
-        g.DrawLine(&pen, w-25, y-2, w-20, y+3);
-        g.DrawLine(&pen, w-20, y+3, w-15, y-2);
-    } else if (id == IDC_PREV || id == IDC_NEXT) {
-        const float dir = id == IDC_PREV ? -1.f : 1.f;
-        g.DrawLine(&pen, x-dir*3, y-6, x+dir*3, y);
-        g.DrawLine(&pen, x+dir*3, y, x-dir*3, y+6);
-    } else if (id == IDC_FAVORITES || id == IDC_ALL) {
-        drawText(g, id == IDC_ALL ? L"Все разрешения" : L"Избранное", {0,0,w,h}, 14,
-                 chosen ? c.accent : c.muted, chosen, true);
-    } else if (row) {
-        const auto size = state.visible[index];
-        if (star) {
-            const bool pinned = state.favorites.contains(size);
-            drawStar(g, x, y, 10, pinned ? c.star : c.muted, pinned);
-        } else {
-            const float ratio = static_cast<float>(size.width) / size.height;
-            const float rw = std::min(32.f, 19.f * ratio);
-            const float rh = rw / ratio;
-            g.DrawRectangle(&pen, 31-rw/2, y-rh/2, rw, rh);
-            drawText(g, label(size), {56,0,w-160,h}, 17, foreground, true);
-            const DWORD divisor = std::gcd(size.width, size.height);
-            const auto aspect = std::to_wstring(size.width/divisor) + L":" + std::to_wstring(size.height/divisor);
-            drawText(g, aspect, {w-110,0,76,h}, 13, c.muted, false, true);
-            if (active) {
-                g.DrawLine(&pen, w-25,y,w-20,y+5);
-                g.DrawLine(&pen, w-20,y+5,w-11,y-6);
+    } else {
+        SolidBrush surface{Color(fill)};
+        rounded(g, {0,0,w,h}, 9, surface);
+        if (id == IDC_MONITOR) {
+            const std::wstring name = state.selected ? state.selected->name : L"Выберите монитор";
+            drawText(g, name, {6,0,w-40,h}, 21, c.ink, true);
+            Font font(L"Segoe UI", 21, FontStyleBold, UnitPixel);
+            RectF measured;
+            g.MeasureString(name.c_str(), -1, &font, PointF(0,0), &measured);
+            const float edge = std::min(w-19, measured.Width+18);
+            g.DrawLine(&pen, edge-4,y-2,edge,y+2);
+            g.DrawLine(&pen, edge,y+2,edge+4,y-2);
+        } else if (id == IDC_ALL) {
+            for (int dx : {10, 19}) {
+                for (int dy : {10, 19}) g.DrawRectangle(&pen,dx,dy,6,6);
             }
+            drawText(g, state.all ? L"В избранное" : L"Все разрешения", {33,0,w-34,h}, 13, foreground);
+        } else {
+            const float start = w - 147;
+            g.DrawRectangle(&pen,start,y-6,19.f,12.f);
+            for (int i=0; i<5; ++i) {
+                g.DrawLine(&pen,start+3+i*3.2f,y-2,start+4+i*3.2f,y-2);
+            }
+            g.DrawLine(&pen,start+5,y+2,start+14,y+2);
+            drawText(g, L"Горячие клавиши", {start+26,0,121,h}, 13, foreground);
         }
     }
     if ((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
@@ -645,33 +689,13 @@ void paintWindow(HWND window, const WindowState& state) {
         g.Clear(Color(c.background));
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-        g.ScaleTransform(client.right / 500.f, state.fullHeight / 520.f);
-        LinearGradientBrush banner(PointF(20,80), PointF(475,180), Color(0xff252359), Color(0xff6353ec));
-        rounded(g, {21, 76, 458, 109}, 18, banner);
-        // Keep the decorative waves away from the mode label.
-        for (int i = 0; i < 16; ++i) {
-            Pen wave(Color(112, 163, 213, 255), 1.15f);
-            g.DrawBezier(&wave, 268, 179-i*2, 340, 170-i*7, 393, 82+i*7, 473, 91+i*3);
-        }
-        const auto title = state.current ? label(dimensions(*state.current)) : L"Выберите экран";
-        drawText(g, title, {42,88,410,52}, 31, 0xffffffff, true);
-        std::wstring subtitle = L"Текущее разрешение";
-        if (state.current) {
-            subtitle += L"   ·   " + std::to_wstring(state.current->dmDisplayFrequency) + L" Гц";
-        }
-        drawText(g, subtitle, {43,139,416,30}, 14, 0xffe0e2ff);
-        if (state.lastPage()) {
-            auto page = std::to_wstring(state.page+1) + L" / " + std::to_wstring(state.lastPage()+1);
-            drawText(g, page, {334,200,60,42}, 13, c.muted, false, true);
-        }
+        g.ScaleTransform(client.right / 460.f, state.fullHeight / 500.f);
+        const float h = 500.f * client.bottom / state.fullHeight;
+        Pen divider(Color(state.dark ? 0xff303336 : 0xffe4e6eb), 1.f);
+        g.DrawLine(&divider, 0.f,h-57,460.f,h-57);
         if (state.visible.empty()) {
-            if (!state.error.empty()) {
-                drawText(g, state.error, {24,298,452,42}, 15, c.muted, false, true);
-            } else {
-                drawStar(g, 250, 302, 15, c.star, false);
-                drawText(g, L"Добавьте разрешения в избранное", {20,324,460,34}, 17, c.ink, true, true);
-                drawText(g, L"Нажмите звезду во вкладке «Все разрешения»", {20,358,460,30}, 14, c.muted, false, true);
-            }
+            drawText(g, state.error.empty() ? L"Отметьте звёздочкой режимы в списке разрешений" : state.error,
+                     {8,78,444,62}, 14, c.muted, false, true);
         }
     }
     BitBlt(dc, 0, 0, client.right, client.bottom, buffer, 0, 0, SRCCOPY);
@@ -681,30 +705,30 @@ void paintWindow(HWND window, const WindowState& state) {
     EndPaint(window, &paint);
 }
 
+#include "controls.inl"
+
 void updateWindow(HWND window, WindowState& state) {
     state.filter();
-    for (int row = 0; row < pageSize; ++row) {
-        const int index = state.page * pageSize + row;
-        HWND button = GetDlgItem(window, IDC_ROW + row);
-        HWND star = GetDlgItem(window, IDC_STAR + row);
-        const bool present = index < static_cast<int>(state.visible.size());
-        if (present) {
-            const auto size = state.visible[index];
-            SetWindowTextW(button, label(size).c_str());
-            SetWindowTextW(star, state.favorites.contains(size) ? L"Убрать из избранного" : L"В избранное");
-        }
-        ShowWindow(button, present ? SW_SHOWNA : SW_HIDE);
-        ShowWindow(star, present ? SW_SHOWNA : SW_HIDE);
+    const int rows = std::clamp(static_cast<int>(state.visible.size()), 1, visibleRows);
+    const int desired = state.fullHeight - MulDiv(state.fullHeight, (visibleRows - rows) * 45, 266);
+    HWND list = GetDlgItem(window, IDC_LIST);
+    RECT layout{7,37,257,37+45*rows};
+    MapDialogRect(window, &layout);
+    MoveWindow(list, layout.left, layout.top, layout.right-layout.left, layout.bottom-layout.top, TRUE);
+    for (int id : {IDC_ALL, IDC_SETTINGS}) {
+        const int x = id == IDC_ALL ? 8 : 140;
+        const int y = 49 + 45*rows;
+        RECT button{x,y,x + (id == IDC_ALL ? 115 : 116),y+21};
+        MapDialogRect(window, &button);
+        MoveWindow(GetDlgItem(window, id), button.left, button.top, button.right-button.left, button.bottom-button.top, TRUE);
     }
-    for (int id : {IDC_NEXT, IDC_PREV}) {
-        ShowWindow(GetDlgItem(window, id), state.lastPage() ? SW_SHOWNA : SW_HIDE);
-    }
-    // Retain room for navigation when paging through a long list.
-    const int rows = state.visible.empty() ? 3 : std::min(pageSize, static_cast<int>(state.visible.size()));
-    const int desired = state.fullHeight - MulDiv(state.fullHeight, (pageSize - rows) * 34, 288);
+    SetDlgItemTextW(window, IDC_ALL, state.all ? L"В избранное" : L"Все разрешения");
+    ShowWindow(list, state.visible.empty() ? SW_HIDE : SW_SHOWNA);
+    updateScroll(list, state);
+    syncBindings(window, state);
     RECT client{}, outer{};
     GetClientRect(window, &client);
-    if (client.bottom != desired) {
+    if (!IsIconic(window) && client.bottom != desired) {
         GetWindowRect(window, &outer);
         const int newHeight = outer.bottom - outer.top + desired - client.bottom;
         MONITORINFO info{};
@@ -729,23 +753,12 @@ void handleAction(HWND window, WindowState& state, int id) {
         state.dark = dark != 0;
     } else if (id == IDC_MONITOR) {
         monitorMenu(window, state);
-    } else if (id == IDC_FAVORITES || id == IDC_ALL) {
-        state.all = id == IDC_ALL;
-        state.page = 0;
-    } else if (id == IDC_PREV || id == IDC_NEXT) {
-        state.page += id == IDC_NEXT ? 1 : -1;
-    } else if (id >= IDC_ROW && id < IDC_STAR + pageSize) {
-        const bool star = id >= IDC_STAR;
-        const int index = state.page * pageSize + id - (star ? IDC_STAR : IDC_ROW);
-        if (index >= static_cast<int>(state.visible.size())) {
-            return;
-        }
-        if (star) {
-            state.toggle(state.visible[index]);
-        } else {
-            applyResolution(window, state, state.visible[index]);
-            refresh(state);
-        }
+    } else if (id == IDC_ALL) {
+        state.all = !state.all;
+        state.offset = state.target = state.focus = 0;
+    } else if (id == IDC_SETTINGS) {
+        if (!state.selected) throw L"Сначала выберите монитор.";
+        editBindings(window, state);
     }
 }
 
@@ -760,6 +773,14 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         const auto icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_VIDEOFORMAT));
         SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
         SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+        for (int id = IDC_MONITOR; id <= IDC_SETTINGS; ++id) {
+            if (HWND button = GetDlgItem(window, id)) SetWindowSubclass(button, hoverProc, 1, 0);
+        }
+        HWND list = GetDlgItem(window, IDC_LIST);
+        RECT bounds{};
+        GetClientRect(list, &bounds);
+        state->rowHeight = std::max(1L, bounds.bottom / visibleRows);
+        SetWindowSubclass(list, listProc, 1, reinterpret_cast<DWORD_PTR>(state));
         if (state->smokeTest) {
             state->resolutions = {{2560,1080}, {1920,1080}, {1280,720}, {1024,768}, {800,600}};
             state->favorites = {{1920,1080}};
@@ -767,9 +788,12 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             bool ready = state->visible.size() == 1 && GetDlgItem(window, IDC_MONITOR) &&
                          GetDlgItem(window, IDC_LIGHT) && GetDlgItem(window, IDC_DARK);
             state->all = true;
-            state->page = 1;
+            state->target = state->rowHeight;
             updateWindow(window, *state);
-            ready = ready && state->visible.size() == 5 && state->lastPage() == 1;
+            ready = ready && state->visible.size() == 5 && state->target > 0 && GetDlgItem(window, IDC_SETTINGS);
+            ready = ready && GetDlgItem(window, IDC_LIST) &&
+                    FindResourceW(nullptr, MAKEINTRESOURCEW(IDD_KEYS), RT_DIALOG) &&
+                    FindResourceW(nullptr, MAKEINTRESOURCEW(IDD_RENAME), RT_DIALOG);
             EndDialog(window, ready ? 0 : 1);
             return TRUE;
         }
@@ -803,8 +827,19 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         updateWindow(window, *state);
         return TRUE;
     case WM_MOUSEWHEEL:
-        state->page += GET_WHEEL_DELTA_WPARAM(wParam) < 0 ? 1 : -1;
-        updateWindow(window, *state);
+        SendDlgItemMessageW(window, IDC_LIST, WM_MOUSEWHEEL, wParam, lParam);
+        return TRUE;
+    case WM_HOTKEY:
+        if (!state->editing && IsWindowEnabled(window) && wParam >= 1 && wParam <= 2 &&
+            state->selected && state->selected->path == state->boundDisplay) {
+            const auto binding = state->bindings[wParam - 1];
+            if (binding.chord && state->rates.contains(binding.size)) {
+                performAction(window, *state, binding.size, Action::Apply);
+            }
+        }
+        return TRUE;
+    case WM_DESTROY:
+        unregisterKeys(window);
         return TRUE;
     case WM_COMMAND: {
         int id = LOWORD(wParam);
@@ -814,6 +849,10 @@ INT_PTR CALLBACK dialogProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         if (id == IDOK) {
             id = GetDlgCtrlID(GetFocus());
+            if (id == IDC_LIST) {
+                SendDlgItemMessageW(window, IDC_LIST, WM_KEYDOWN, VK_RETURN, 0);
+                return TRUE;
+            }
         }
         if (HIWORD(wParam) != BN_CLICKED) {
             return FALSE;
@@ -844,6 +883,8 @@ int main(int argc, char* argv[]) {
         return checkIconResource();
     }
 
+    INITCOMMONCONTROLSEX controls{sizeof controls, ICC_HOTKEY_CLASS};
+    if (!InitCommonControlsEx(&controls)) return 1;
     SetProcessDPIAware();
     WindowState state;
     state.smokeTest = command == "--check-ui";

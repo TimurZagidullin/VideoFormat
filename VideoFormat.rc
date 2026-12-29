@@ -3,24 +3,42 @@
 #pragma code_page(65001)
 IDI_VIDEOFORMAT ICON "VideoFormat.ico"
 #define BUTTON_STYLE BS_OWNERDRAW | WS_TABSTOP
-IDD_MAIN DIALOGEX 0, 0, 280, 288
+IDD_MAIN DIALOGEX 0, 0, 264, 266
 STYLE WS_CLIPCHILDREN | DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CAPTION "VideoFormat"
 FONT 9, "Segoe UI", 400, 0, 1
 BEGIN
-    CONTROL "Выбрать монитор", IDC_MONITOR, "Button", BUTTON_STYLE, 12, 10, 192, 24
-    CONTROL "Светлая тема", IDC_LIGHT, "Button", BUTTON_STYLE, 216, 10, 26, 24
-    CONTROL "Тёмная тема", IDC_DARK, "Button", BUTTON_STYLE, 242, 10, 26, 24
-    CONTROL "Избранное", IDC_FAVORITES, "Button", BUTTON_STYLE, 12, 111, 77, 23
-    CONTROL "Все разрешения", IDC_ALL, "Button", BUTTON_STYLE, 91, 111, 95, 23
-    CONTROL "Назад", IDC_PREV, "Button", BUTTON_STYLE, 222, 111, 22, 23
-    CONTROL "Вперёд", IDC_NEXT, "Button", BUTTON_STYLE, 246, 111, 22, 23
-    CONTROL "", 210, "Button", BUTTON_STYLE, 12, 140, 225, 31
-    CONTROL "", 220, "Button", BUTTON_STYLE, 237, 140, 31, 31
-    CONTROL "", 211, "Button", BUTTON_STYLE, 12, 174, 225, 31
-    CONTROL "", 221, "Button", BUTTON_STYLE, 237, 174, 31, 31
-    CONTROL "", 212, "Button", BUTTON_STYLE, 12, 208, 225, 31
-    CONTROL "", 222, "Button", BUTTON_STYLE, 237, 208, 31, 31
-    CONTROL "", 213, "Button", BUTTON_STYLE, 12, 242, 225, 31
-    CONTROL "", 223, "Button", BUTTON_STYLE, 237, 242, 31, 31
+    CONTROL "Выбрать монитор", IDC_MONITOR, "Button", BUTTON_STYLE, 9, 8, 193, 24
+    CONTROL "Светлая тема", IDC_LIGHT, "Button", BUTTON_STYLE, 212, 10, 21, 18
+    CONTROL "Тёмная тема", IDC_DARK, "Button", BUTTON_STYLE, 233, 10, 21, 18
+    CONTROL "", IDC_LIST, "Static", SS_NOTIFY | WS_TABSTOP | WS_VSCROLL, 7, 37, 250, 180
+    CONTROL "Все разрешения", IDC_ALL, "Button", BUTTON_STYLE, 8, 229, 115, 21
+    CONTROL "Горячие клавиши", IDC_SETTINGS, "Button", BUTTON_STYLE, 140, 229, 116, 21
+END
+
+IDD_RENAME DIALOGEX 0,0,222,81
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU
+CAPTION "Название избранного"
+FONT 9,"Segoe UI"
+BEGIN
+    LTEXT "Название", -1, 10, 9, 200, 12
+    EDITTEXT IDC_NAME, 10, 23, 202, 16, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "Сохранить", IDOK, 86, 51, 64, 18
+    PUSHBUTTON "Отмена", IDCANCEL, 155, 51, 57, 18
+END
+
+IDD_KEYS DIALOGEX 0,0,284,148
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU
+CAPTION "Настройки · Горячие клавиши"
+FONT 9,"Segoe UI"
+BEGIN
+    LTEXT "Выберите два режима и нажмите сочетания в полях справа. Клавиши работают, пока VideoFormat открыт или свёрнут.", -1, 11, 9, 262, 28
+    COMBOBOX IDC_MODE1, 11, 42, 141, 130, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL "", IDC_KEY1, "msctls_hotkey32", WS_TABSTOP, 158, 42, 115, 16, WS_EX_CLIENTEDGE
+    COMBOBOX IDC_MODE2, 11, 66, 141, 130, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL "", IDC_KEY2, "msctls_hotkey32", WS_TABSTOP, 158, 66, 115, 16, WS_EX_CLIENTEDGE
+    LTEXT "Используйте Ctrl или Alt вместе с клавишей.", -1, 11, 92, 262, 16
+    PUSHBUTTON "Очистить", IDC_CLEAR, 11, 116, 62, 18
+    DEFPUSHBUTTON "Сохранить", IDOK, 146, 116, 64, 18
+    PUSHBUTTON "Отмена", IDCANCEL, 215, 116, 58, 18
 END
